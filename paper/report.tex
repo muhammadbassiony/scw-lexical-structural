@@ -1,0 +1,509 @@
+\documentclass[letterpaper,11pt]{article}
+
+% Packages
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{cite} % IEEE numeric citations; sorts and compresses [1]--[3]
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{listings}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta}
+\usepackage[section]{placeins} % keeps each section's floats inside it
+\usepackage{caption}
+\captionsetup[table]{skip=6pt}
+\usepackage[hidelinks]{hyperref}
+
+\lstset{basicstyle=\ttfamily\footnotesize, breaklines=true, frame=single, columns=fullflexible}
+
+% Marks anything not yet settled (paper-outline.md drafting rules); none may remain at submission.
+\newcommand{\pending}[1]{\textbf{[PENDING: #1]}}
+
+\hypersetup{pdftitle={Lexical and Structural Retrieval for Repository-Level Code Completion under Small Budgets}, pdfauthor={Muhammad Bassiony}}
+
+\begin{document}
+
+\title{Lexical and Structural Retrieval for Repository-Level Code Completion under Small Budgets}
+\author{Muhammad Bassiony\\University of Basel}
+\date{16 December 2026}
+\maketitle
+
+\begin{abstract}
+Coding models need code from other files of a repository, but only a small part of a repository fits in a prompt, and every token of it is paid for. Published retrieval methods that choose this part are hard to compare, since their evaluations differ in model, prompt and budget. We compare a lexical retriever, BM25, and a structural one, DraCo, with no retrieval and with an unranked control. Model, prompt and token counting are held fixed, and the retrieval budget is varied, on three Python benchmarks with one small, low-cost model, Gemma 4 26B A4B, and answers are scored by exact match. Outside ReccEval, the unranked control rarely helped, while BM25 helped on every benchmark. When a new line was completed, which code was retrieved mattered more than how much: the smallest budget already gave most of BM25's gain, and more tokens mainly added cost. DraCo helped consistently only on ReccEval, the one benchmark where the line being completed had already begun, and retrieved nothing for 29\% of RepoEval tasks. BM25 completions were more often exact when the retrieved code contained the reference line.
+\end{abstract}
+
+\section{Introduction}\label{s:introduction}
+
+Language models trained on code can complete a developer's next line, but that line often depends on code the model cannot see. Early benchmarks for these models asked them to complete a line or a function using only the file being edited~\cite{chen2021codex,lu2021codexglue}. Real software is not written this way. Established projects split their code into many files and modules, and the next line a developer writes often calls a class or function defined somewhere else~\cite{ding2023crosscodeeval}. Without that definition the model can only guess the name, and it often guesses wrong~\cite{ding2023crosscodeeval}.
+
+The simplest solution, passing the whole repository, does not work: models have limited context windows, and Google keeps billions of lines of code in a single repository~\cite{potvin2016google}. Some code must therefore be chosen to fill a limited retrieval budget, and making that choice is what repository-level retrieval does. The choice also has a price: hosted models charge per token, so every retrieved token is paid for. With smaller budgets, the choice is even more important.
+
+Several ways of choosing this code have been proposed. Lexical methods such as BM25~\cite{robertson2009bm25} rank code by the words it shares with the code being written~\cite{ding2023crosscodeeval,zhang2023repocoder}; structural methods such as DraCo follow imports and dataflow to the definitions the current line needs~\cite{cheng2024draco}. Each reports gains, but the gains are hard to compare: the papers differ in the model, in how code is chunked, in how tokens are counted and in how large the budget is. Retrieved code can also make a completion worse~\cite{ding2023crosscodeeval,wu2024repoformer}. The closest study compares BM25 with DraCo across budgets and finds BM25 stronger below about 8K tokens~\cite{galimzyanov2025practical}.
+
+We compare how methods select code with the model, prompt layout and token counting held fixed. BM25 and DraCo are compared with no retrieval, the baseline, and with an unranked control that selects random repository code. The methods share one prompt layout and one way of counting tokens, at budgets from 512 to 4,096 tokens. We test them on three benchmarks that release whole repositories, RepoEval, Long Code Arena (LCA) and ReccEval, using a small, low-cost hosted model that can also run locally. We ask:
+
+\begin{enumerate}
+  \item \textbf{RQ1:} Across a range of retrieval budgets, which retrieval method most improves code-completion accuracy over no retrieval?
+  \item \textbf{RQ2:} When retrieved code contains more of the functions, classes and variables a correct answer uses, does the model complete the line correctly more often?
+\end{enumerate}
+
+Retrieved code is \emph{relevant} when it contains the functions, classes and variables the correct line uses and the code before the cursor does not already show. Our contributions are (1) a controlled comparison of code selection, with an unranked control, at a range of small budgets, and (2) a measure of relevance kept separate from accuracy. We study Python line completion and judge answers by agreement with the original code, not by running them. BM25 improved accuracy on every dataset, with most of its gain already at its smallest budget on new-line tasks (cursor at the start of a line); the unranked control rarely helped, and DraCo clearly helped only on ReccEval.
+
+\section{Related work}\label{s:related}
+
+\paragraph{Benchmarks.} Repository-level completion needs benchmarks that ship the repository itself. Most take open-source repositories at a fixed point in time and create tasks by cutting out a piece of code for the model to complete. RepoCoder~\cite{zhang2023repocoder} introduced RepoEval: eight Python repositories created in 2022, with 1,600 line and 1,600 API completion tasks. Its authors also proposed a method that retrieves and generates completions in rounds, though most of its gain comes from the first round. CrossCodeEval~\cite{ding2023crosscodeeval} used static analysis to keep only statements that need a definition from another file, in four languages (2,665 Python tasks). Only its prepared contexts are public, so new retrievers cannot be run on it. RepoBench~\cite{liu2024repobench} tests retrieval, completion and the full pipeline separately, over snippets the authors extracted rather than whole repositories. Long Code Arena~\cite{bogomolov2024lca} gives each task the repository as it was before the file was added, groups repositories into four size sets and labels each line by where its names are defined. Building the context from the files nearest in the folder tree raised CodeLlama-7B's EM on its in-project lines. ReccEval~\cite{cheng2024draco} takes 6,461 tasks from 2,635 Python packages and places the cursor in the middle of a line rather than at its start. Of these, RepoEval, Long Code Arena and ReccEval ship complete repositories that new retrievers can search.
+
+\paragraph{Evaluation measures.} Most of these benchmarks judge a completion by how closely it matches the original code. Exact match (EM) counts answers identical to the reference, and edit similarity (ES) gives partial credit by edit distance~\cite{zhang2023repocoder}. CrossCodeEval added identifier match (ID.EM and identifier F1), which compares only the names in the answer with those in the reference, since naming the right definition is what cross-file context should help with~\cite{ding2023crosscodeeval}. Other benchmarks run the completed code against unit tests, as in RepoEval's function-level tasks and CodeRAG-Bench~\cite{zhang2023repocoder,wang2025coderagbench}, which needs repositories that can be installed and tested. Matching measures check agreement, not correctness: a different but correct line scores zero under EM.
+
+\paragraph{Lexical retrieval.} BM25~\cite{robertson2009bm25} scores a chunk by the words it shares with a query and is the usual lexical baseline in this literature. ReACC~\cite{lu2022reacc} used it to retrieve similar code for completion and raised line EM, though from an external corpus rather than the same repository. On CrossCodeEval, BM25 raised Python EM but lowered TypeScript ES, and came close to dense retrievers~\cite{ding2023crosscodeeval}. RLPG~\cite{shrivastava2023rlpg} found that BM25 over files beat both no context and random context. Better Call Grep~\cite{wang2026bettercallgrep} has the model write grep-like searches and reranks the hits with BM25, beating a plain grep pipeline on Python CrossCodeEval.
+
+\paragraph{Structural and learned retrieval.} Structural methods follow the program rather than its words. CoCoMIC~\cite{ding2024cocomic} builds an import graph and gives a fine-tuned model compressed entities from other files; entities one and two hops away beat random ones. DraCo~\cite{cheng2024draco} needs no training. It parses the repository into a graph of modules, classes, functions and variables, then follows the dataflow and imports of the unfinished code to the definitions it needs. DraCo beat RepoCoder on Python CrossCodeEval, but by less on ReccEval, where it even fell slightly behind two-pass RepoCoder with the smallest model~\cite{cheng2024draco}. The authors explain the difference by where the cursor sits: every CrossCodeEval cursor follows a dot, where a definition is needed, while ReccEval cursors often follow part of a name, which suits text similarity. GraphCoder~\cite{liu2024graphcoder} combines both families, retrieving by Jaccard similarity and reranking with a graph of statements.
+
+\paragraph{Usefulness and budgets.} Retrieved code is not always useful. Repoformer~\cite{wu2024repoformer} trained a model to decide when to retrieve, and retrieving selectively beat always retrieving. CodeRAG-Bench~\cite{wang2025coderagbench} found that even gold documents are not an upper bound, so relevant and useful are not the same thing. RLPG judged a prompt by whether it made the completion succeed and used random context from the same repository as a baseline, a precedent for our unranked control. The study closest to ours is Practical Code RAG~\cite{galimzyanov2025practical}. It varies chunking and similarity scoring on Long Code Arena across budgets from 128 to 16K tokens with one 1.3B model, and finds that BM25 with word splitting beats dense retrieval. It also compares BM25 with DraCo, and BM25 does better below about 8K tokens. None of these studies compares lexical and structural retrieval against an unranked control at small budgets on several whole-repository benchmarks, with relevance measured apart from accuracy.
+
+\section{Methods}\label{s:methods}
+
+\subsection{Overview}\label{s:overview}
+
+Figure~\ref{f:pipeline} shows how a single task moves through our pipeline. Each method ranks code from the repository's other files; the ranked code is cut to the retrieval budget and placed before the code preceding the cursor, and the model's answer is compared with the code the developer wrote.
+
+\begin{figure}[t]
+  \centering
+  \begin{tikzpicture}[
+      node distance=5mm and 7mm,
+      box/.style={draw, rounded corners=2pt, align=center, font=\small, minimum height=10mm, inner sep=4pt},
+      data/.style={box, fill=black!6},
+      arrow/.style={-{Stealth[length=2mm]}, thick}]
+    \node[data] (task) {Task: repository,\\file, cursor};
+    \node[box, right=of task] (remove) {Remove the file\\being completed};
+    \node[box, right=of remove] (rank) {Method ranks code\\(unranked, BM25, DraCo)};
+    \node[box, right=of rank] (cut) {Format as comments,\\cut to 512--4,096 tokens};
+    \node[box, below=10mm of remove] (prefix) {Prefix: last\\2,048 tokens};
+    \node[box, below=10mm of cut] (prompt) {Prompt: retrieved\\code, then the prefix};
+    \node[box, below=10mm of prompt] (model) {Model writes\\what comes next};
+    \node[data] (score) at (rank |- model) {Score against\\the original};
+    \draw[arrow] (task) -- (remove);
+    \draw[arrow] (task.south) |- (prefix.west);
+    \draw[arrow] (remove) -- (rank);
+    \draw[arrow] (rank) -- (cut);
+    \draw[arrow] (cut) -- (prompt);
+    \draw[arrow] (prefix) -- (prompt);
+    \draw[arrow] (prompt) -- (model);
+    \draw[arrow] (model) -- (score);
+  \end{tikzpicture}
+  \caption{How one task moves through the pipeline. The variants differ only in the ranking and the budget; the baseline skips both steps, and a task for which DraCo finds nothing gets the baseline's prompt.}
+  \label{f:pipeline}
+\end{figure}
+
+\subsection{Datasets}\label{s:datasets}
+
+We use three benchmarks that release whole repositories, split into six datasets (Table~\ref{t:datasets}).
+
+\begin{table}[t]
+  \centering
+  \caption{The datasets. Repository size is the median (and range) over a dataset's repositories, or snapshots on LCA, in characters of Python code, including the file being completed. RepoEval API excludes 9 tasks that duplicate another exactly.}
+  \label{t:datasets}
+  \small
+  \begin{tabular}{lrlll}
+    \toprule
+    Dataset & Tasks & Repositories & Repository size & Cursor \\
+    \midrule
+    RepoEval line & 1,600 & 8 & 1.7M (0.67M--4.2M) & start of a line \\
+    RepoEval API & 1,591 & 8 & 1.7M (0.67M--4.2M) & start of a line \\
+    LCA medium & 2,236 & 63 (150 snapshots) & 164K (64K--221K) & start of a line \\
+    LCA large & 2,595 & 75 (243 snapshots) & 568K (206K--798K) & start of a line \\
+    LCA huge & 2,901 & 74 (281 snapshots) & 2.0M (0.80M--40.9M) & start of a line \\
+    ReccEval & 6,461 & 2,635 packages & 66K (3.6K--4.7M) & middle of a line \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+RepoEval~\cite{zhang2023repocoder} provides line and API completion tasks. Each repository is searched in its final state, so other files may contain code written after the line being completed. Long Code Arena~\cite{bogomolov2024lca} instead gives each repository as it was before the commit that added the file, and we use only its \emph{inproject} tasks, whose answer uses a function or class defined in another file of the repository. ReccEval~\cite{cheng2024draco} contains one task per file from Python packages published on PyPI; unlike the other two benchmarks, every cursor sits in the middle of a line, and the answer is the rest of that line.
+
+To limit cost, we evaluate a sample of 500 tasks per dataset.
+
+\subsection{Information boundary}\label{s:boundary}
+
+No method ever sees the file being completed. The model sees only the code before the cursor in that file, the \emph{prefix}, cut to its last 2,048 tokens to keep prompts short and cheap, and never the code it must predict.
+
+\subsection{Baseline, budgets and variants}\label{s:variants}
+
+The baseline gives the model only the prefix. Each retrieval method runs at four budgets of retrieved code, 512, 1,024, 2,048 and 4,096 tokens. We refer to each combination of a method and a budget, such as \texttt{bm25-2048}, as a \emph{variant}; every task is run under the twelve retrieval variants and the baseline. Every budget is cut from the same ranked list, so a larger budget only adds lower-ranked code.
+
+\subsection{Retrieval methods}\label{s:retrieval}
+
+Each method returns a ranked list of code chunks from the other files; shared steps format every chunk the same way, as comments under its file path, and cut the list at the budget with the model's tokenizer, so the path comments count toward the budget. Chunks are shown best first, so the last one may be cut short. The methods therefore differ in how they split code into chunks and which chunks they rank first; DraCo may also return less code than the budget.
+
+\emph{BM25}~\cite{robertson2009bm25} follows CrossCodeEval's code~\cite{ding2023crosscodeeval,cceval2023code}: every Python file is split into chunks of ten non-blank lines, the last ten non-blank lines of the prefix form the query, and the 50 best-scoring chunks are shown as comments under their file path.
+
+\emph{The unranked control} uses the same \emph{pool} as BM25, all ten-line chunks of the other files, but, instead of scoring them, draws 50 at random, with the draw seeded by the task so that every budget sees the same chunks in the same order. Comparing it with BM25 at the same budget isolates the value of ranking.
+
+\emph{DraCo}~\cite{cheng2024draco} builds a dataflow graph of the repository, follows the values on the prefix's last line back through the prefix's imports, and retrieves the definitions it reaches, grouped by module, so a chunk can be a whole class or function. Definitions reached through the dataflow come first, then those of the prefix's other repository imports; DraCo stops when it runs out of definitions, so it often fills less than its budget. We copied the authors' parser, analysis and search~\cite{draco2024code} unchanged and adapted only the surrounding code, mainly to exclude the target file, and to use our shared format and budget cut. Because DraCo enters the repository only through imports in the prefix, and RepoEval's released prefixes often start partway into a file, it retrieves nothing for 29\% of RepoEval tasks.
+
+\subsection{Prompt}\label{s:prompt}
+
+Each prompt has a system message, which we wrote (Listing~\ref{l:system}), and a user message. The user message follows CrossCodeEval's layout: the retrieved code, written as comments under the path of the file each chunk came from, then a newline and the prefix. No prompt is rejected for its length. Answers are limited to 128 tokens, or 512 for RepoEval's API tasks, which can span several lines.
+
+\begin{lstlisting}[caption={The system message of every call, verbatim.}, label={l:system}, float=t]
+Continue the code exactly where it stops. The code may stop in the middle of a line, or even in
+the middle of a name: then reply with only the missing rest of that line, starting from the
+exact character where the code stops, without repeating anything already written. Otherwise
+start with the line that comes next. Reply with only the code that comes next: no explanations,
+no Markdown, and do not repeat the code you were given.
+\end{lstlisting}
+
+\subsection{Model}\label{s:model}
+
+We use Gemma 4 26B A4B, a small, low-cost model, served through OpenRouter's API. All calls use temperature 0, so the most likely token is chosen and no sampling seed applies, and reasoning is disabled; a hosted model may still answer a repeated prompt differently (Appendix~\ref{a:limitations}). Every call goes to a single provider serving the model's full BF16 weights~\cite{openrouter2026gemma}.
+
+\subsection{Metrics}\label{s:metrics}
+
+We measure four things: whether the answer agrees with the original, whether the retrieved code was relevant, whether it helped, and what it cost.
+
+\paragraph{Agreement with the original.} Exact match (EM), which we also call accuracy, counts an answer as exact only if its lines equal the original code once every line is stripped of leading and trailing spaces and blank lines are dropped; only as many answer lines as the original has are compared, so anything written after them is ignored. Edit similarity (ES) gives partial credit: one minus the number of character edits needed to turn the answer into the original, divided by the length of the longer of the two, so 1 means identical. Identifier match compares only the names, the identifiers CrossCodeEval's extractor finds other than Python keywords, such as variables, functions and attributes: ID.EM counts an answer as correct only if it contains exactly the original's names in the same order, while identifier F1 measures how much the two sets of names overlap, ignoring order. EM and ES use RepoCoder's code~\cite{codet2023code} and identifier match uses CrossCodeEval's~\cite{cceval2023code}, after removing any Markdown fence the model adds. A task whose call never succeeds scores zero.
+
+We report every dataset separately, since they differ in what is completed, in the state of the searched repository and in size.
+
+\paragraph{Relevance.} For the retrieved code the model was shown, \emph{identifier coverage} is the share of the names the correct answer needs, and the prefix does not already contain, that appear in it; a \emph{line hit} means the answer's first line appears in it as a whole line. Both measures use the correct answer, so they describe the retrieval after the fact; no method could use them to select code.
+
+\paragraph{Gain and cost.} A variant's gain is its change in EM against the baseline on the same tasks, in percentage points. Cost is the price the provider reports for each call, together with the time each method spends indexing a repository and searching it for each task.
+
+\section{Results}\label{s:results}
+
+\subsection{Results overview}\label{s:res-overview}
+
+Without retrieval, Gemma completes 26--28\% of RepoEval tasks exactly, 19--20\% of each LCA set and only 7.8\% of ReccEval. BM25 scores highest on every dataset except ReccEval, where it ties with DraCo (Table~\ref{t:em}, Figure~\ref{f:em-budget}).
+
+\begin{table}[t]
+  \centering
+  \caption{Exact match (\%) per variant and dataset, 500 tasks each, from a single run (Appendix~\ref{a:reproducibility}); the best variant per dataset in bold. BM25 scores highest on every dataset but ReccEval, where it ties with DraCo. Exact match is the score used throughout, since the other three scores (Appendix~\ref{a:results}) rank the methods the same way apart from near-ties. One task is 0.2 points; at an exact match near 30\%, the binomial standard error over 500 tasks is about 2 points, so we do not read gaps under 2 points as differences.}
+  \label{t:em}
+  \small
+  \setlength{\tabcolsep}{5pt}
+  \input{../results/figures/em_table.tex}
+\end{table}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\textwidth]{../results/figures/em_by_budget.pdf}
+  \caption{Exact match against the retrieval budget, one line per method; the baseline is dashed and each budget doubles the last. BM25 leads at every budget on every dataset except ReccEval, where DraCo is clearly ahead only at 1,024 tokens and the two are close at the other budgets. All panels share one scale. BM25 gets most of its benefit at the smallest budget, except on ReccEval, where both methods keep gaining as the budget grows.}
+  \label{f:em-budget}
+\end{figure}
+
+\subsection{Accuracy by method and budget (RQ1)}\label{s:res-rq1}
+
+\subsubsection{BM25}\label{s:res-bm25}
+
+BM25 scores 5 to 31 points above the baseline at every budget. Returns diminish: at 512 tokens BM25 already reaches 49--85\% of its gain at 4,096, and 2,048 to 4,096 tokens adds at most 2.6 points.
+
+\subsubsection{The unranked control}\label{s:res-unranked}
+
+On RepoEval and LCA, the control's random chunks leave the model about where the prefix alone does, at most 5.2 points above the baseline, the largest gain at 4,096 tokens on LCA medium, and on RepoEval API below it at every budget. They help more on ReccEval, by 3 to 12 points.
+
+\subsubsection{DraCo}\label{s:res-draco}
+
+On RepoEval and LCA, DraCo stays less than 2 points from the baseline in 15 of 20 variants; most of the exceptions are on LCA medium, where it gains 2.4 to 6.0 points. On ReccEval it gains 17 points at 512 tokens and 31 at 4,096. Failed calls, scored zero, lower DraCo's three largest RepoEval API variants by up to 2 points each, 10 of their 500 calls.
+
+Part of the reason is that DraCo retrieves nothing, leaving the baseline's prompt, for 29--30\% of RepoEval tasks and 16--19\% of LCA tasks, mostly because the prefix holds no import that DraCo can follow into the repository (Table~\ref{t:draco-empty}). Even on the 352--422 tasks per dataset where it retrieves code, its change on RepoEval and LCA is only $-1.0$ to $+3.6$ points at 2,048 tokens.
+
+\subsubsection{Comparing the methods}\label{s:res-ranking}
+
+BM25 and the control show the same number of tokens from the same pool, yet BM25 leads by 7 to 25 points at every budget on every dataset, and it leads DraCo by 6 to 24 points on RepoEval and LCA.
+
+Figure~\ref{f:gained-lost} shows where these averages come from. At 2,048 tokens, BM25 gains 66--156 tasks per dataset and loses 14--22. On RepoEval and LCA, DraCo gains 12--24 and loses 8--20, and the control loses at least as many as it gains on four of the five sets.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\textwidth]{../results/figures/gained_lost.pdf}
+  \caption{Tasks each method gained (exact only with retrieval) and lost (exact only without it) against the baseline at 2,048 tokens; the gap between the bars is the change in exact match. BM25 gains far more tasks than it loses, and failed calls explain almost none of the changes. Outside ReccEval, the control and DraCo gain few tasks and often lose as many as they gain.}
+  \label{f:gained-lost}
+\end{figure}
+
+Across LCA's size sets, BM25's gain at 2,048 tokens falls from 26.8 points on medium to 17.8 on huge, while the other two methods stay within about three points of the baseline.
+
+In answer to RQ1, BM25 improves accuracy most at every budget on RepoEval and LCA. On ReccEval, DraCo is ahead only at 1,024 tokens, by 4.6 points, and within 2 points of BM25 at the other budgets. Repository code helps mainly when it is ranked for the task, and a small BM25 budget already gives most of the gain. We saw no relation between repository size and which method won, but the three LCA sets hold different repositories. In our setting, BM25 with a small budget is therefore the better default. ReccEval differs from the other benchmarks in more than its cursor position, so we cannot tell whether cursor position explains why DraCo does as well as BM25 there.
+
+\subsection{Relevance and accuracy (RQ2)}\label{s:res-rq2}
+
+Which method retrieves the more relevant code depends on the benchmark. By identifier coverage, BM25 selects the more relevant code on RepoEval and LCA at every budget, and DraCo does on ReccEval (Figure~\ref{f:coverage}). Part of BM25's lead there is the answer's own line, which its code contains for 23--37\% of RepoEval and LCA tasks at 2,048 tokens, against at most 5\% for the other methods.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\textwidth]{../results/figures/coverage_by_budget.pdf}
+  \caption{Identifier coverage against the retrieval budget. Coverage is the share of the names the correct line uses, and the prefix does not already show, that appear in the retrieved code, averaged over the tasks whose answer needs such names (243--465 of 500); it needs the reference answer. Coverage grows with the budget for every method, as more code shows more names. BM25's code covers the most on RepoEval and LCA, and DraCo's on ReccEval; outside ReccEval, DraCo's coverage stays closer to the control's than to BM25's.}
+  \label{f:coverage}
+\end{figure}
+
+Higher coverage alone did not mean higher accuracy. On RepoEval and LCA, the control's coverage grows from 4--9\% to 24--42\% with the budget, with little or no gain in EM or identifier F1 (Figures~\ref{f:coverage} and~\ref{f:em-f1}). The answer's own line did: BM25's answers are exact 65--94\% of the time when its code contains the answer's line (62--183 tasks per dataset), but only 16--23\% on RepoEval and LCA (43--52 tasks; 42\% of 221 on ReccEval) when it shows all the needed names without the line; these groups also differ in difficulty, not only in what was retrieved. On ReccEval at 2,048 tokens, DraCo raised EM from 7.8\% to 37.0\%, while only 5 of 500 tasks had an exact line hit.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\textwidth]{../results/figures/em_vs_id_f1.pdf}
+  \caption{Exact match against identifier F1, one point per variant (four per method, one per budget); the baseline is the grey diamond. Identifier F1 measures how far the names in an answer, such as functions, classes and variables, match those of the original line, so it gives credit for naming the right code even when the line is not exact. The two scores rise together on every dataset. Outside ReccEval, BM25's points sit well above and to the right of the baseline, while the control's and DraCo's mostly stay close to it: their code rarely led the model to the right names.}
+  \label{f:em-f1}
+\end{figure}
+
+In answer to RQ2, retrieved code that contains more of the functions, classes and variables the answer uses did not by itself go with more exact completions, and neither method selects more relevant code in general. Where a new line is written, accuracy was much higher on tasks where the retrieved code contained the answer's line itself, which coincides with much of BM25's advantage, though these tasks may also be easier. Where the line has already begun, as on ReccEval, the needed names were enough far more often.
+
+\subsection{Cost}\label{s:res-cost}
+
+On RepoEval and LCA, a small BM25 budget gave the most gain per dollar of all variants (Figure~\ref{f:em-cost}). With BM25, 1,000 tasks cost \$0.113 at 512 tokens and \$0.284 at 4,096, against \$0.088 without retrieval (Table~\ref{t:cost}), so the smallest budget gives 49--85\% of BM25's gain at 4,096 tokens at 40\% of the price of the largest; on RepoEval and LCA, the larger budgets add 3 to 7 points at up to 2.5 times the price. DraCo is the cheapest method because it fills less than its budget, and the control buys little or nothing.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\textwidth]{../results/figures/em_vs_cost.pdf}
+  \caption{Exact match against the price of 1,000 tasks, one point per variant, with budgets growing from left to right; the grey diamond is the baseline. Outside ReccEval, BM25's steepest step is from the baseline to its smallest budget, after which its line flattens, and on RepoEval API it falls after 1,024 tokens; the control's line stays near the baseline. On ReccEval, BM25 and DraCo both keep rising. DraCo, though cheapest at each budget because it fills less than its budget, stays near the baseline outside ReccEval.}
+  \label{f:em-cost}
+\end{figure}
+
+\section{Conclusions}\label{s:conclusion}
+
+We compared a lexical retriever, BM25, and a structural one, DraCo, for a small, low-cost model, against no retrieval and an unranked control, with the model, prompt and token counting held fixed. The unranked control, drawing at random from BM25's own pool, gained at most 5.2 points outside ReccEval, whereas BM25, choosing from the same pool, gained 5 to 31 points of exact match at every budget on every dataset. On new-line tasks, which code was retrieved mattered more than how much: BM25's smallest budget already gave most of its gain, and larger budgets added 3 to 7 points at up to 2.5 times the price. DraCo consistently helped only on ReccEval, where the line had already begun, and matched BM25 there from 2,048 tokens. BM25's completions were far more often exact when its code contained the answer's line, while code that only showed the needed names did not reliably raise accuracy.
+
+For a small model writing new lines, BM25 with a small budget is therefore a strong and cheap default on these benchmarks. Our results agree in direction with published ones (Appendix~\ref{a:published}): lexical retrieval helped on RepoEval line tasks by a margin close to RepoCoder's~\cite{zhang2023repocoder}, and BM25 led DraCo on LCA at every budget, as Practical Code RAG found below about 8K tokens~\cite{galimzyanov2025practical}; the exception is DraCo's lead over lexical retrieval on ReccEval~\cite{cheng2024draco}, which we saw clearly only at 1,024 tokens. DraCo's ReccEval result fits its authors' explanation by cursor position~\cite{cheng2024draco}; we suspect the reason is that it follows the dataflow of the prefix's last line, which mid-line names the definition the answer uses, though our benchmarks cannot separate cursor position from the benchmark itself. Some benchmark properties may favour BM25: RepoEval and ReccEval are searched in their final state, a third of LCA medium's lines appear word for word elsewhere in their repository, and the model may have seen these public repositories in training. These findings rest on one model and one run of 500 tasks per dataset (Appendix~\ref{a:limitations}). Open questions remain: the effect of cursor position on tasks from the same repositories, other models and budgets beyond 4,096 tokens, other retrievers such as GraphCoder~\cite{liu2024graphcoder} and Better Call Grep~\cite{wang2026bettercallgrep}, and whether the completions also pass when run.
+
+\bibliographystyle{IEEEtran}
+\bibliography{references}
+
+\appendix
+
+\section{Limitations}\label{a:limitations}
+
+\paragraph{Single run and model.} Our results rest on one run of one model. Ideally every task of every dataset would be run several times and the scores averaged. Within the course's time and budget we ran one stratified sample of 500 tasks per dataset, once: running every task would take about 226,000 calls, 5.8 times our run's calls, and each repeat would add as much again, so we chose breadth, six datasets and 13 variants, over full datasets and repeats. We report no confidence intervals, and we do not interpret differences of one or two points, which rest on a handful of the 500 tasks (Figure~\ref{f:gained-lost}). 89 of the 39,000 calls failed after retries and score zero; 30 of them belong to DraCo's three largest RepoEval API variants, lowering each by at most 2 points. All results come from Gemma 4 26B A4B, and a hosted model may answer a repeated prompt differently even at temperature 0, which one run cannot show.
+
+\paragraph{Task dependence.} Tasks from one repository are not independent: each RepoEval dataset's 500 tasks come from only eight repositories, so they carry less evidence than 500 independent tasks. Our model and prompt also differ from the source papers', so absolute scores are not comparable with theirs (Appendix~\ref{a:published}).
+
+\paragraph{Training data.} The benchmarks are built from public code written in 2022 and 2023: RepoEval's repositories were created after January 2022 and taken in January 2023~\cite{zhang2023repocoder}, Long Code Arena's files were added after January 2022~\cite{bogomolov2024lca}, and ReccEval's packages were first released on PyPI between January and April 2023~\cite{cheng2024draco}. This code, and the benchmarks built from it, have been public since 2023 and 2024, years before our study, so the model, or an earlier model it was built from, has most likely seen many of these repositories during training, and we cannot rule out that some answers are recalled rather than inferred from the prompt. Recall would raise every variant's score, the baseline's included, so it should affect absolute scores more than the comparison between methods, though it could favour BM25, whose code most often contains the answer's line and so may cue a recalled answer.
+
+\paragraph{Measures.} Our measures have limits of their own. Answers are scored by agreement with the original code, not by running them. Identifier coverage and line hits use the reference answer, so their link to accuracy is an association, not an effect.
+
+\paragraph{Benchmarks and setting.} Some differences in our results come from the public benchmarks rather than from the methods. ReccEval is the only benchmark whose cursor sits mid-line, so the effect of cursor position cannot be separated from the benchmark, and LCA's size sets hold different repositories, so the effect of size cannot be separated from the repositories. Some properties work against DraCo: many of RepoEval's released prompts start partway into a file (352 of 1,600 line and 510 of the original 1,600 API prompts) and may lack the imports DraCo follows, and LCA's snapshots predate the commit that added the file, which often added what the file imports. Others may favour lexical retrieval: RepoEval and ReccEval are searched in their final state, and 753 of 2,236 LCA medium lines appear word for word elsewhere in their repository. Our 2,048-token prefix, chosen to keep prompts cheap, also shortens the in-file code of 33\% of RepoEval line tasks and 44\% of its API tasks, which leaves retrieval more to add.
+
+\paragraph{Scope.} Finally, we study Python line completion only, at budgets up to 4,096 tokens. With one lexical and one structural method, our findings on structural retrieval concern DraCo, not the family. Of the benchmarks we found in other languages, CrossCodeEval adds Java, TypeScript and C\#, and RepoBench adds Java, but neither releases whole repositories that a new retriever could search~\cite{ding2023crosscodeeval,liu2024repobench}, and DraCo was designed for Python only~\cite{cheng2024draco}.
+
+\section{Comparison with published results}\label{a:published}
+
+Absolute scores are not comparable across papers, which differ in model, prompt and token counting, so Tables~\ref{t:published-repoeval} and~\ref{t:published-recceval} compare the direction and rough size of each published finding with ours. Budgets are matched roughly: RepoCoder~\cite{zhang2023repocoder} retrieves about 2K tokens and DraCo~\cite{cheng2024draco} about 4K, so we use our 2,048- and 4,096-token variants. Published lexical retrieval is one pass of RepoCoder's sparse retriever; ours is BM25.
+
+\begin{table}[h]
+  \centering
+  \caption{RepoEval: exact match (\%) without retrieval and with one pass of lexical retrieval. RepoCoder~\cite{zhang2023repocoder} used GPT-3.5-Turbo with about 2K retrieved tokens; we use Gemma 4 26B A4B with BM25 at 2,048 tokens. Gains use RepoCoder's unrounded scores.}
+  \label{t:published-repoeval}
+  \small
+  \begin{tabular}{llrrr}
+    \toprule
+    Task & Source & No retrieval & Lexical retrieval & Gain \\
+    \midrule
+    Line & RepoCoder~\cite{zhang2023repocoder} & 40.6 & 55.3 & +14.8 \\
+    Line & Ours & 26.0 & 40.2 & +14.2 \\
+    API & RepoCoder~\cite{zhang2023repocoder} & 34.1 & 47.7 & +13.6 \\
+    API & Ours & 28.0 & 36.8 & +8.8 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+On RepoEval, lexical retrieval helps in both studies, by a similar margin on line tasks and by less in ours on API tasks. Our scores are lower than RepoCoder's throughout, as expected from a different model and prompt, but the gains point the same way.
+
+\begin{table}[h]
+  \centering
+  \caption{ReccEval: exact match (\%) with lexical retrieval and with DraCo, at about 4K retrieved tokens (ours: 4,096).}
+  \label{t:published-recceval}
+  \small
+  \begin{tabular}{lrrrr}
+    \toprule
+    Source and model & No retrieval & Lexical & DraCo & DraCo $-$ lexical \\
+    \midrule
+    DraCo paper~\cite{cheng2024draco}, StarCoder-15.5B & 12.8 & 42.7 & 46.5 & +3.8 \\
+    DraCo paper~\cite{cheng2024draco}, CodeGen-350M & 4.0 & 19.4 & 22.1 & +2.7 \\
+    Ours, Gemma 4 26B A4B & 7.8 & 38.8 & 38.6 & $-0.2$ \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+On ReccEval, both methods help strongly in both studies. DraCo's authors report it ahead of lexical retrieval by 2.7 to 3.8 points with these two models~\cite{cheng2024draco}; with our model the two are level at 4,096 tokens, and DraCo led clearly only at 1,024 tokens, by 4.6 points. Practical Code RAG found BM25 ahead of DraCo on Long Code Arena below about 8K tokens~\cite{galimzyanov2025practical}; in our runs BM25 led by 13.8 to 23.6 points at every budget up to 4,096. Our results therefore agree in direction with all three studies, except for DraCo's lead over lexical retrieval on ReccEval, which we see clearly only at 1,024 tokens.
+
+\section{Additional results}\label{a:results}
+
+This appendix gives the results behind the summaries in Section~\ref{s:results}, one part per topic.
+
+\subsection{Other scores}
+
+Edit similarity, identifier exact match and identifier F1 rank BM25 first on every dataset, as exact match does, except on ReccEval, where DraCo's best variant leads BM25's on the two identifier scores by less than one point (Figure~\ref{f:metrics} and Table~\ref{t:es}).
+
+\begin{figure}[h]
+  \centering
+  \includegraphics[width=\textwidth]{../results/figures/metrics_at_2048.pdf}
+  \caption{All four scores per method at 2,048 tokens: exact match (EM), edit similarity (ES), identifier exact match (ID.EM) and identifier F1 (ID F1), defined in Section~\ref{s:metrics}; \texttt{none} is the baseline.}
+  \label{f:metrics}
+\end{figure}
+
+\begin{table}[h]
+  \centering
+  \caption{Edit similarity (\%) per variant and dataset, 500 tasks each; the best variant per dataset in bold.}
+  \label{t:es}
+  \small
+  \setlength{\tabcolsep}{5pt}
+  \input{../results/figures/es_table.tex}
+\end{table}
+
+\FloatBarrier
+
+\subsection{Coverage and exact match}
+
+Where the retrieved code shows all the names the answer needs, BM25's answers are exact far more often than the control's or DraCo's outside ReccEval (Table~\ref{t:coverage-em}). Outside ReccEval, exact match is lowest for every method when only some of the names are shown, though these groups hold few tasks.
+
+\begin{table}[h]
+  \centering
+  \caption{Exact match (\%) at 2,048 tokens, with the number of tasks in brackets, split by how many of the names the answer needs, and the prefix lacks, the retrieved code shows. Only tasks with such names are counted.}
+  \label{t:coverage-em}
+  \small
+  % From results/report.md, "Answers by coverage", at 2,048 tokens.
+  \begin{tabular}{llrrr}
+  \toprule
+  Method & Dataset & None shown & Some shown & All shown \\
+  \midrule
+  bm25 & RepoEval line & 10.5 (105) & 0.0 (19) & 44.5 (119) \\
+   & RepoEval API & 11.1 (108) & 3.0 (33) & 41.5 (106) \\
+   & LCA medium & 8.5 (106) & 4.2 (24) & 62.5 (152) \\
+   & LCA large & 5.4 (93) & 0.0 (24) & 50.4 (135) \\
+   & LCA huge & 11.6 (112) & 4.2 (24) & 56.9 (123) \\
+   & ReccEval & 7.2 (153) & 13.9 (36) & 52.2 (276) \\
+  \midrule
+  unranked & RepoEval line & 9.5 (169) & 0.0 (36) & 15.8 (38) \\
+   & RepoEval API & 8.4 (191) & 3.1 (32) & 4.2 (24) \\
+   & LCA medium & 9.5 (189) & 2.8 (36) & 19.3 (57) \\
+   & LCA large & 6.1 (180) & 2.6 (39) & 6.1 (33) \\
+   & LCA huge & 9.4 (191) & 0.0 (32) & 16.7 (36) \\
+   & ReccEval & 5.6 (306) & 0.0 (36) & 38.2 (123) \\
+  \midrule
+  draco & RepoEval line & 9.8 (194) & 0.0 (22) & 29.6 (27) \\
+   & RepoEval API & 12.1 (165) & 0.0 (38) & 11.4 (44) \\
+   & LCA medium & 10.5 (190) & 3.0 (33) & 15.3 (59) \\
+   & LCA large & 5.7 (175) & 0.0 (32) & 15.6 (45) \\
+   & LCA huge & 8.1 (210) & 4.8 (21) & 14.3 (28) \\
+   & ReccEval & 7.7 (130) & 12.5 (40) & 53.6 (295) \\
+  \bottomrule
+  \end{tabular}
+\end{table}
+
+\FloatBarrier
+
+\subsection{Empty DraCo retrievals}
+
+On RepoEval, DraCo mostly retrieves nothing because the released prompt starts below the file's imports; on LCA, because the file imports only standard-library or third-party code, or imports a module that the snapshot does not yet hold (Table~\ref{t:draco-empty}). ReccEval has almost no empty retrievals.
+
+\begin{table}[h]
+  \centering
+  \caption{Why DraCo retrieved nothing, on the sampled tasks where it did; the same tasks are empty at every budget.}
+  \label{t:draco-empty}
+  \small
+  \begin{tabular}{lr>{\raggedright\arraybackslash}p{9.5cm}}
+    \toprule
+    Dataset & Empty & Main causes \\
+    \midrule
+    RepoEval line & 148 & prompt starts below the file's imports 80; only standard-library or third-party imports 58; other 10 \\
+    RepoEval API & 146 & prompt starts below the file's imports 145; prefix fails to parse 1 \\
+    LCA medium & 87 & module not in the snapshot 44; only standard-library or third-party imports 27; other 16 \\
+    LCA large & 78 & only standard-library or third-party imports 45; module not in the snapshot 23; other 10 \\
+    LCA huge & 97 & only standard-library or third-party imports 64; module not in the snapshot 26; other 7 \\
+    ReccEval & 2 & whole-package import resolves to a folder 2 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\FloatBarrier
+
+\subsection{Retrieval time}
+
+Indexing prepares the repository once per file being completed, BM25 and the control splitting it into ten-line chunks of words and DraCo parsing it into a dataflow graph, and search ranks that index for each task; neither uses the model's tokenizer, which only cuts the ranked code to the budget afterwards, outside these timings. Indexing time grows with repository size for every method, and DraCo's is the highest at every size (Figure~\ref{f:retrieval-time}). DraCo searches more slowly than BM25 in the smallest repositories and faster in the largest, since its search time barely grows with size.
+
+\begin{figure}[h]
+  \centering
+  \includegraphics[width=\textwidth]{../results/figures/retrieval_time.pdf}
+  \caption{Median retrieval time per method by repository size, in thousand characters of Python code: indexing on the left, search on the right, on a log-scale time axis, timed on a MacBook Pro with an Apple M2 Pro.}
+  \label{f:retrieval-time}
+\end{figure}
+
+\subsection{Tokens and cost}
+
+The run was served through OpenRouter by a single provider, Prime Intellect, on its lower-priced Flex tier, with the model's full BF16 weights. Its 39,443 attempts used 116.8 million input and 4.8 million output tokens and cost \$6.25. At the tier's prices of \$0.047 per million input and \$0.169 per million output tokens~\cite{openrouter2026gemma}, these tokens would cost \$6.30; the provider cached some repeated prompt prefixes and charged less for them, about 1\% less in total. Caching changes only the price, not the prompts the model receives, so it affects neither the results nor their reproduction. Running every task of the six datasets under all 13 variants, about 226,000 calls, would take about 658 million input and 24 million output tokens, scaling each dataset's mean tokens per task to its full size, and cost about \$35 at the same prices. Table~\ref{t:cost} gives the mean tokens and price per variant behind Figure~\ref{f:em-cost}: BM25 and the control fill their budgets, while DraCo fills less, since it often finds fewer definitions than the budget holds, or none.
+
+\begin{table}[h]
+  \centering
+  \caption{Mean retrieved and input tokens per task, and USD per 1,000 tasks, over all 3,000 tasks.}
+  \label{t:cost}
+  \small
+  \input{../results/figures/cost_table.tex}
+\end{table}
+
+\FloatBarrier
+
+\section{Reproducibility}\label{a:reproducibility}
+
+All results come from one run; Listing~\ref{l:system} gives the system message and Section~\ref{s:model} the model settings. The run made 39,443 attempts for 39,000 calls and cost \$6.25; 89 calls never succeeded after retries and score zero. Each dataset's sample of 500 tasks is stratified by repository, was drawn before any result was seen and is shared by all variants. We reuse the authors' code of DraCo~\cite{draco2024code}, CrossCodeEval~\cite{cceval2023code}, RepoCoder~\cite{codet2023code} and Long Code Arena's baselines~\cite{lcabaselines2024code}, each at a pinned commit (DraCo \texttt{7d558cd}, CrossCodeEval \texttt{40c68d2}, RepoCoder \texttt{35f54d6}, Long Code Arena baselines \texttt{5b1b564}). Our BM25 is the Okapi variant from the \texttt{rank\_bm25} library with default parameters, as in CrossCodeEval's code; it differs from their setup in three details: words are split with a regular expression instead of NLTK, the target file is excluded, and each of our budgets is filled instead of their five chunks in 512 tokens.
+
+\clearpage
+\section*{AI tools used}
+
+Following the University of Basel's guidelines on citing AI tools, this table lists the generative AI tools used for this paper.
+
+\begin{center}
+  \small
+  \begin{tabular}{>{\raggedright\arraybackslash}p{3.2cm}>{\raggedright\arraybackslash}p{5.2cm}>{\raggedright\arraybackslash}p{3.8cm}>{\raggedright\arraybackslash}p{2.4cm}}
+    \toprule
+    AI-based tool & Type of use & Affected parts of the work & Date \\
+    \midrule
+    Claude/Claude Code (Anthropic), ChatGPT/Codex (OpenAI) & Writing, testing and debugging the experiment harness. & Experiment code; all figures and tables; Appendices B--C & 28 September--13 December 2026 \\
+    \midrule
+    ChatGPT/Codex (OpenAI) & Assistance in literature search. & Section 2; bibliography & 28 September--13 December 2026 \\
+    \midrule
+    Claude/Claude Code (Anthropic) & Assistance in drafting \& reviewing the final paper submission. & All sections and appendices & 2--13 December 2026 \\
+    \bottomrule
+  \end{tabular}
+\end{center}
+
+\clearpage
+\section*{Declaration of Independent Authorship}
+
+I attest with my signature that I have completed this paper independently and without any assistance from third parties and that the information concerning the sources used in this paper is true and complete in every respect. All sources that have been quoted or paraphrased have been referenced accordingly.
+
+Additionally, I affirm that any text passages written with the help of AI-supported technology are marked as such, including a reference to the AI-supported program used.
+
+This paper may be checked for plagiarism and use of AI-supported technology using appropriate software. I understand that unethical conduct may lead to a grade of 1 or ``fail'' or to expulsion from the course of studies.
+
+I have taken note of the fact that in the event of a justified suspicion of the unauthorized or undisclosed use of AI in written performance assessments, I am upon request obligated to cooperate in confirming or ruling out the suspicion, for example by attending an interview.
+
+\vspace{3cm}
+\noindent
+\begin{tabular}{@{}p{7cm}@{\hspace{1.5cm}}p{7cm}@{}}
+  \rule{7cm}{0.4pt} & \rule{7cm}{0.4pt} \\
+  Place, date & Signature (Muhammad Bassiony) \\
+\end{tabular}
+
+\clearpage
+\section*{Word count}
+
+Words of running text per section; headings, figures, tables, captions, listings, references and appendices are not counted.
+
+\begin{center}
+  \begin{tabular}{lr}
+    \toprule
+    Section & Words \\
+    \midrule
+    Abstract & 185 \\
+    1 Introduction & 514 \\
+    2 Related work & 711 \\
+    3 Methods & 1,054 \\
+    4 Results & 866 \\
+    5 Conclusions & 376 \\
+    \midrule
+    Body, Sections 1--5 & 3,521 \\
+    Abstract and Sections 1--5 & 3,706 \\
+    \bottomrule
+  \end{tabular}
+\end{center}
+
+\end{document}

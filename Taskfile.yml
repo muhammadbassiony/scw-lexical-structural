@@ -1,0 +1,54 @@
+version: '3'
+
+tasks:
+  default:
+    cmds:
+      - task --list
+
+  build:
+    desc: Build the image; skipped unless its dependencies changed
+    sources: [Dockerfile, pyproject.toml, uv.lock]
+    cmds:
+      - docker compose build
+
+  download:
+    desc: Download missing datasets and the tokenizer named by MODEL_TOKENIZER in .env
+    cmds:
+      - task: build
+      - docker compose run --rm download
+
+  dry:
+    desc: "Build and save every condition's prompts in a new run folder, no model calls. E.g. task dry -- --debug"
+    cmds:
+      - task: build
+      - docker compose run --rm experiment dry {{.CLI_ARGS}}
+
+  run:
+    desc: "Prepare, generate and report: task run -- --debug | --sample N (new run), task run -- runs/<id> (continue)"
+    cmds:
+      - task: build
+      - docker compose run --rm experiment run {{.CLI_ARGS}}
+
+  report:
+    desc: "Rescore a run and rewrite its report, no model calls: task report -- runs/<id>"
+    cmds:
+      - task: build
+      - docker compose run --rm experiment report {{.CLI_ARGS}}
+
+  figures:
+    desc: "Draw the paper's figures and tables from a scored run, no model calls: task figures -- runs/<id>"
+    cmds:
+      - task: build
+      - docker compose run --rm experiment figures {{.CLI_ARGS}}
+
+  test:
+    desc: Run unit tests; no datasets, credentials or model calls needed
+    cmds:
+      - task: build
+      - docker compose run --rm --no-deps --entrypoint uv experiment run --frozen --no-sync python -m unittest discover -s tests
+
+  lint:
+    desc: Check style and types (ruff, pyright)
+    cmds:
+      - task: build
+      - docker compose run --rm --no-deps --entrypoint sh experiment -c "uv run --frozen --no-sync ruff check scw tests && uv run --frozen --no-sync pyright"

@@ -1,0 +1,26 @@
+# Shared by both services; each lists its own mounts.
+x-harness: &harness
+  build: .
+  image: scw-harness:local
+  env_file:
+    - path: .env
+      required: false  # `task report` and `task test` need no key
+
+services:
+  experiment:
+    <<: *harness
+    volumes:
+      - ./scw:/app/scw:ro
+      - ./tests:/app/tests:ro
+      - ./datasets:/app/datasets:ro
+      - ./tokenizers:/app/tokenizers:ro
+      - ./runs:/app/runs
+
+  # The same image, allowed to write datasets/ and tokenizers/: it downloads what is missing.
+  download:
+    <<: *harness
+    command: ["download"]
+    volumes:
+      - ./scw:/app/scw:ro
+      - ./datasets:/app/datasets
+      - ./tokenizers:/app/tokenizers

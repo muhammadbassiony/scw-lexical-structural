@@ -1,0 +1,22 @@
+\begin{tabular}{lrrrrrr}
+\toprule
+Variant & RepoEval line & RepoEval API & LCA medium & LCA large & LCA huge & ReccEval \\
+\midrule
+\texttt{none} & 48.4 & 55.6 & 44.8 & 45.5 & 47.6 & 42.2 \\
+\midrule
+\texttt{bm25-512} & 58.2 & 61.2 & 58.7 & 55.9 & 57.3 & 54.3 \\
+\texttt{bm25-1024} & 59.1 & 62.1 & 60.5 & 57.3 & 58.9 & 57.3 \\
+\texttt{bm25-2048} & \textbf{60.4} & 61.8 & \textbf{63.1} & 59.5 & \textbf{59.9} & 62.4 \\
+\texttt{bm25-4096} & 59.9 & \textbf{62.2} & \textbf{63.1} & \textbf{60.6} & 59.6 & \textbf{65.1} \\
+\midrule
+\texttt{unranked-512} & 47.0 & 53.7 & 45.8 & 44.6 & 46.4 & 43.9 \\
+\texttt{unranked-1024} & 47.4 & 52.0 & 44.8 & 43.4 & 45.3 & 44.8 \\
+\texttt{unranked-2048} & 46.8 & 51.9 & 45.8 & 43.1 & 46.5 & 47.9 \\
+\texttt{unranked-4096} & 46.9 & 51.6 & 48.9 & 43.3 & 45.4 & 52.0 \\
+\midrule
+\texttt{draco-512} & 48.9 & 55.0 & 46.8 & 44.7 & 47.8 & 53.7 \\
+\texttt{draco-1024} & 49.2 & 53.6 & 46.6 & 45.1 & 46.5 & 58.9 \\
+\texttt{draco-2048} & 49.1 & 54.8 & 47.4 & 45.8 & 46.9 & 62.7 \\
+\texttt{draco-4096} & 49.4 & 54.3 & 49.9 & 45.7 & 46.7 & 64.1 \\
+\bottomrule
+\end{tabular}

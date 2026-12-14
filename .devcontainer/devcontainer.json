@@ -1,0 +1,7 @@
+{
+  "name": "SCW harness",
+  "dockerComposeFile": "../compose.yaml",
+  "service": "experiment",
+  "workspaceFolder": "/app",
+  "overrideCommand": true
+}

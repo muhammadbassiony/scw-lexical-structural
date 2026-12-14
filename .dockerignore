@@ -1,0 +1,8 @@
+datasets/
+runs/
+.env
+.venv/
+**/__pycache__/
+tokenizers/
+paper/
+results/
